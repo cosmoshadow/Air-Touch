@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.IBinder
 import android.os.SystemClock
+import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -44,6 +45,9 @@ class GestureService : Service(), LifecycleOwner {
         super.onCreate()
         registry.currentState = Lifecycle.State.STARTED
 
+        cursorX = resources.displayMetrics.widthPixels / 2f
+        cursorY = resources.displayMetrics.heightPixels / 2f
+
         val channel = NotificationChannel("airtouch", "AirTouch", NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val notification = Notification.Builder(this, "airtouch")
@@ -64,6 +68,7 @@ class GestureService : Service(), LifecycleOwner {
         providerFuture.addListener({
             val provider = providerFuture.get()
             val analysis = ImageAnalysis.Builder()
+                .setTargetResolution(Size(480, 360))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
@@ -87,7 +92,10 @@ class GestureService : Service(), LifecycleOwner {
 
     private fun handle(result: GestureRecognizerResult) {
         val service = AirTouchAccessibility.instance ?: return
-        if (result.gestures().isEmpty() || result.landmarks().isEmpty()) return
+        if (result.gestures().isEmpty() || result.landmarks().isEmpty()) {
+            service.hideCursor()
+            return
+        }
 
         val name = result.gestures()[0][0].categoryName()
         val hand = result.landmarks()[0]
@@ -99,20 +107,24 @@ class GestureService : Service(), LifecycleOwner {
         if (name == "Open_Palm" && now - lastToggle > 1500) {
             paused = !paused
             lastToggle = now
+        }
+        if (paused) {
+            service.showCursor(cursorX, cursorY, 2)
             return
         }
-        if (paused) return
 
         val index = hand[8]
         val thumb = hand[4]
         val pinch = hypot(index.x() - thumb.x(), index.y() - thumb.y()) < 0.05f
 
-        val mapX = ((index.x() - 0.2f) / 0.6f).coerceIn(0f, 1f)
-        val mapY = ((index.y() - 0.2f) / 0.6f).coerceIn(0f, 1f)
         if (name == "Pointing_Up") {
-            cursorX = mapX * w
-            cursorY = mapY * h
+            val targetX = ((index.x() - 0.2f) / 0.6f).coerceIn(0f, 1f) * w
+            val targetY = ((index.y() - 0.2f) / 0.6f).coerceIn(0f, 1f) * h
+            cursorX += (targetX - cursorX) * 0.35f
+            cursorY += (targetY - cursorY) * 0.35f
         }
+
+        service.showCursor(cursorX, cursorY, if (pinch) 1 else 0)
 
         if (pinch && now - lastTap > 800) {
             lastTap = now
