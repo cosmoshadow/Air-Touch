@@ -12,10 +12,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: 8.7
-      - name: Download gesture model
+      - name: Download model and font
         run: |
           mkdir -p app/src/main/assets
-          curl -L -o app/src/main/assets/gesture_recognizer.task https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task
+          curl -fL -o app/src/main/assets/gesture_recognizer.task https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task
+          curl -fL -o app/src/main/assets/tinos.ttf https://raw.githubusercontent.com/google/fonts/main/apache/tinos/Tinos-Regular.ttf || true
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
