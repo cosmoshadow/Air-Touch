@@ -1,22 +1,13 @@
 package com.boss.airtouch
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
-import android.content.BroadcastReceiver
-import android.content.Context
+import android.app.*
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.os.IBinder
-import android.os.SystemClock
+import android.os.*
 import android.util.Size
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
+import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -31,83 +22,59 @@ import java.util.concurrent.Executors
 import kotlin.math.hypot
 
 class GestureService : Service(), LifecycleOwner {
-
-    companion object {
-        const val FREEZE_ON = 0.45f
-        const val FREEZE_OFF = 0.60f
-        const val TAP_AT = 0.28f
-        @Volatile var rawX = -1f
-        @Volatile var rawY = -1f
-        @Volatile var rawTime = 0L
-        @Volatile var calibrating = false
-    }
-
     private val registry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = registry
-
     private var recognizer: GestureRecognizer? = null
-    private var cameraProvider: ProcessCameraProvider? = null
+    private var provider: ProcessCameraProvider? = null
     private val executor = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private var bound = false
+    private var userPaused = false
 
-    @Volatile private var screenOn = true
-    @Volatile private var paused = false
-    @Volatile private var lastHandTime = 0L
+    private var paused = false
+    private var lastHand = 0L
     private var lastFrame = 0L
-    private var lastToggle = 0L
     private var lastAction = 0L
-    private var lastTap = 0L
+    private var palmSince = 0L
+    private var palmUsed = false
+    private var pinchEnd = 0L
 
-    private var haveFilter = false
-    private var fx = 0f
-    private var fy = 0f
-    private var frozen = false
-    private var frozenX = 0f
-    private var frozenY = 0f
-    private var tapped = false
+    private var fx = -1f
+    private var fy = -1f
+    private var pinching = false
+    private var dragging = false
+    private var pinchStart = 0L
+    private var startX = 0f
+    private var startY = 0f
+    private var midX = 0f
+    private var midY = 0f
 
-    private val hx = FloatArray(4)
-    private val hy = FloatArray(4)
-    private var hi = 0
-    private var hn = 0
-
-    private val screenReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, i: Intent?) {
-            if (i?.action == Intent.ACTION_SCREEN_OFF) {
-                screenOn = false
-                cameraProvider?.unbindAll()
-                AirTouchAccessibility.instance?.hideCursor()
-            } else if (i?.action == Intent.ACTION_SCREEN_ON) {
-                screenOn = true
-                bindCamera()
-            }
+    private val watch = object : Runnable {
+        override fun run() {
+            updateCamera()
+            main.postDelayed(this, 500)
         }
     }
 
-    private fun push(x: Float, y: Float) {
-        hx[hi] = x
-        hy[hi] = y
-        hi = (hi + 1) % 4
-        if (hn < 4) hn++
+    private fun notice(): Notification {
+        val toggle = PendingIntent.getService(
+            this, 0, Intent(this, GestureService::class.java).setAction("toggle"),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, "airtouch")
+            .setContentTitle(if (userPaused) "AirTouch paused" else "AirTouch is running")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .addAction(Notification.Action.Builder(null, if (userPaused) "Resume" else "Pause", toggle).build())
+            .build()
     }
 
     override fun onCreate() {
         super.onCreate()
         registry.currentState = Lifecycle.State.STARTED
-
-        val channel = NotificationChannel("airtouch", "AirTouch", NotificationManager.IMPORTANCE_LOW)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        val notification = Notification.Builder(this, "airtouch")
-            .setContentTitle("AirTouch is watching your hand")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .build()
-        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
-
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-        }
-        ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("airtouch", "AirTouch", NotificationManager.IMPORTANCE_LOW)
+        )
+        startForeground(1, notice(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
         val options = GestureRecognizer.GestureRecognizerOptions.builder()
             .setBaseOptions(BaseOptions.builder().setModelAssetPath("gesture_recognizer.task").build())
             .setRunningMode(RunningMode.LIVE_STREAM)
@@ -115,163 +82,165 @@ class GestureService : Service(), LifecycleOwner {
             .setResultListener { result, _ -> handle(result) }
             .build()
         recognizer = GestureRecognizer.createFromOptions(this, options)
-
-        val providerFuture = ProcessCameraProvider.getInstance(this)
-        providerFuture.addListener({
-            cameraProvider = providerFuture.get()
-            bindCamera()
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            provider = future.get()
+            main.post(watch)
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun bindCamera() {
-        val provider = cameraProvider ?: return
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "toggle") {
+            userPaused = !userPaused
+            getSystemService(NotificationManager::class.java).notify(1, notice())
+            updateCamera()
+        }
+        return START_STICKY
+    }
+
+    private fun updateCamera() {
+        val p = provider ?: return
+        val want = !userPaused && !AirTouchAccessibility.lockScreenShowing &&
+            getSystemService(PowerManager::class.java).isInteractive &&
+            !getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        if (want == bound) return
+        bound = want
+        p.unbindAll()
+        if (!want) {
+            release()
+            return
+        }
         val analysis = ImageAnalysis.Builder()
             .setTargetResolution(Size(480, 360))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
-        analysis.setAnalyzer(executor) { proxy -> analyze(proxy) }
-        provider.unbindAll()
-        provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+        analysis.setAnalyzer(executor) { analyze(it) }
+        p.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
     }
 
     private fun analyze(proxy: ImageProxy) {
         val now = SystemClock.uptimeMillis()
-        val idle = paused || now - lastHandTime > 2000
-        val gap = if (idle) 250L else 33L
-        if (!screenOn || now - lastFrame < gap) {
+        val gap = if (paused || now - lastHand > 2000) 250L else 33L
+        if (now - lastFrame < gap) {
             proxy.close()
             return
         }
         lastFrame = now
-
         val raw = proxy.toBitmap()
-        val matrix = Matrix().apply {
+        val m = Matrix().apply {
             postRotate(proxy.imageInfo.rotationDegrees.toFloat())
             postScale(-1f, 1f)
         }
-        val bitmap = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        val bitmap = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
         proxy.close()
-        val image = BitmapImageBuilder(bitmap).build()
-        recognizer?.recognizeAsync(image, SystemClock.uptimeMillis())
+        recognizer?.recognizeAsync(BitmapImageBuilder(bitmap).build(), now)
+    }
+
+    private fun release() {
+        if (dragging) AirTouchAccessibility.instance?.dragEnd()
+        dragging = false
+        pinching = false
+        AirTouchAccessibility.instance?.hideCursor()
     }
 
     private fun handle(result: GestureRecognizerResult) {
         val service = AirTouchAccessibility.instance ?: return
         if (result.gestures().isEmpty() || result.landmarks().isEmpty()) {
-            service.hideCursor()
-            haveFilter = false
-            frozen = false
-            tapped = false
-            hn = 0
+            palmSince = 0L
+            release()
             return
         }
-
         val now = SystemClock.uptimeMillis()
-        lastHandTime = now
+        lastHand = now
         val name = result.gestures()[0][0].categoryName()
         val hand = result.landmarks()[0]
-        rawX = hand[8].x()
-        rawY = hand[8].y()
-        rawTime = now
-        if (calibrating) {
+        val w = service.screenW
+        val h = service.screenH
+        val index = hand[8]
+        val thumb = hand[4]
+        val size = maxOf(hypot(hand[0].x() - hand[9].x(), hand[0].y() - hand[9].y()), 0.01f)
+        val ratio = hypot(index.x() - thumb.x(), index.y() - thumb.y()) / size
+
+        if (name == "Open_Palm" && !pinching && now - pinchEnd > 1000) {
+            if (palmSince == 0L) palmSince = now
+            if (!palmUsed && now - palmSince > 700) {
+                paused = !paused
+                palmUsed = true
+            }
+        } else {
+            palmSince = 0L
+            palmUsed = false
+        }
+        if (fx < 0f) {
+            fx = w / 2
+            fy = h / 2
+        }
+        if (paused) {
             service.hideCursor()
             return
         }
-        val w = service.screenW
-        val h = service.screenH
 
-        if (name == "Open_Palm" && now - lastToggle > 1500) {
-            paused = !paused
-            lastToggle = now
+        val mx = (index.x() + thumb.x()) / 2
+        val my = (index.y() + thumb.y()) / 2
+        if (!pinching && ratio < 0.3f) {
+            pinching = true
+            pinchStart = now
+            startX = fx
+            startY = fy
+            midX = mx
+            midY = my
         }
-        if (paused) {
-            service.setTarget(if (haveFilter) fx else w / 2, if (haveFilter) fy else h / 2, 2)
-            return
-        }
-
-        val index = hand[8]
-        val thumb = hand[4]
-        val wrist = hand[0]
-        val knuckle = hand[9]
-        val handSize = hypot(wrist.x() - knuckle.x(), wrist.y() - knuckle.y())
-        val ratio = hypot(index.x() - thumb.x(), index.y() - thumb.y()) / maxOf(handSize, 0.01f)
-
-        val minX = Prefs.minX(this)
-        val maxX = Prefs.maxX(this)
-        val minY = Prefs.minY(this)
-        val maxY = Prefs.maxY(this)
-        val rx = ((index.x() - minX) / (maxX - minX)).coerceIn(0f, 1f) * w
-        val ry = ((index.y() - minY) / (maxY - minY)).coerceIn(0f, 1f) * h
-
-        if (!frozen && ratio < FREEZE_ON) {
-            frozen = true
-            tapped = false
-            if (hn > 0) {
-                val i = if (hn < 4) 0 else hi
-                frozenX = hx[i]
-                frozenY = hy[i]
-            } else {
-                frozenX = fx
-                frozenY = fy
+        if (pinching) {
+            val x = (startX + (mx - midX) / 0.5f * w).coerceIn(0f, w - 1)
+            val y = (startY + (my - midY) / 0.45f * h).coerceIn(0f, h - 1)
+            val moved = hypot(x - startX, y - startY)
+            if (!dragging && (now - pinchStart > 450 || moved > w * 0.12f)) {
+                dragging = true
+                service.dragStart(startX, startY)
             }
-        } else if (frozen && ratio > FREEZE_OFF) {
-            frozen = false
-            tapped = false
-            fx = frozenX
-            fy = frozenY
-            hn = 0
-        }
-
-        if (!frozen && name == "Pointing_Up") {
-            if (!haveFilter) {
-                fx = rx
-                fy = ry
-                haveFilter = true
+            if (dragging) {
+                fx = x
+                fy = y
+                service.dragMove(x, y)
             }
-            val d = hypot(rx - fx, ry - fy)
-            val alpha = (0.12f + d / 150f).coerceAtMost(0.9f)
-            fx += (rx - fx) * alpha
-            fy += (ry - fy) * alpha
-            push(fx, fy)
-        }
-        if (!haveFilter) {
-            fx = w / 2
-            fy = h / 2
-            haveFilter = true
-        }
-
-        val px = if (frozen) frozenX else fx
-        val py = if (frozen) frozenY else fy
-        service.setTarget(px, py, if (frozen) 1 else 0)
-
-        if (frozen) {
-            if (!tapped && ratio < TAP_AT && now - lastTap > 600) {
-                tapped = true
-                lastTap = now
-                service.tap(frozenX, frozenY)
+            service.setTarget(fx, fy, 1)
+            if (ratio > 0.5f) {
+                if (dragging) service.dragEnd() else service.tap(startX, startY)
+                pinching = false
+                dragging = false
+                pinchEnd = now
             }
             return
         }
+
+        if (name == "Pointing_Up" && ratio > 0.55f) {
+            val x = ((index.x() - 0.25f) / 0.5f).coerceIn(0f, 1f) * (w - 1)
+            val y = ((index.y() - 0.25f) / 0.45f).coerceIn(0f, 1f) * (h - 1)
+            val a = (0.15f + hypot(x - fx, y - fy) / 200f).coerceAtMost(0.9f)
+            fx += (x - fx) * a
+            fy += (y - fy) * a
+        }
+        service.setTarget(fx, fy, 0)
 
         if (now - lastAction < 900) return
         when (name) {
             "Closed_Fist" -> service.goBack()
             "Victory" -> service.goHome()
-            "Thumb_Up" -> service.swipe(w / 2, h * 0.3f, w / 2, h * 0.7f)
-            "Thumb_Down" -> service.swipe(w / 2, h * 0.7f, w / 2, h * 0.3f)
+            "Thumb_Up" -> service.swipe(w / 2, h * 0.3f, h * 0.7f)
+            "Thumb_Down" -> service.swipe(w / 2, h * 0.7f, h * 0.3f)
             else -> return
         }
         lastAction = now
     }
 
     override fun onDestroy() {
-        unregisterReceiver(screenReceiver)
+        main.removeCallbacks(watch)
         registry.currentState = Lifecycle.State.DESTROYED
-        cameraProvider?.unbindAll()
+        provider?.unbindAll()
         recognizer?.close()
         executor.shutdown()
-        AirTouchAccessibility.instance?.hideCursor()
+        release()
         super.onDestroy()
     }
 
