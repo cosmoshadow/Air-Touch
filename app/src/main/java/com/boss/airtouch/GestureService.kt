@@ -22,14 +22,6 @@ import java.util.concurrent.Executors
 import kotlin.math.hypot
 
 class GestureService : Service(), LifecycleOwner {
-    companion object {
-        // Tuning numbers
-        const val PINCH_ON = 0.38f    // raise if pinch is not detected
-        const val PINCH_OFF = 0.55f
-        const val HOLD_MS = 400L      // hold this long to grab
-        const val DRAG_MOVE = 0.05f   // raise if taps turn into drags
-    }
-
     private val registry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = registry
     private var recognizer: GestureRecognizer? = null
@@ -51,13 +43,11 @@ class GestureService : Service(), LifecycleOwner {
     private var fy = -1f
     private var pinching = false
     private var dragging = false
-    private var openFrames = 0
     private var pinchStart = 0L
     private var startX = 0f
     private var startY = 0f
-    private var knuckleX = 0f
-    private var knuckleY = 0f
-    private val history = ArrayDeque<Triple<Long, Float, Float>>()
+    private var midX = 0f
+    private var midY = 0f
 
     private val watch = object : Runnable {
         override fun run() {
@@ -151,33 +141,26 @@ class GestureService : Service(), LifecycleOwner {
         if (dragging) AirTouchAccessibility.instance?.dragEnd()
         dragging = false
         pinching = false
-        history.clear()
         AirTouchAccessibility.instance?.hideCursor()
     }
 
     private fun handle(result: GestureRecognizerResult) {
         val service = AirTouchAccessibility.instance ?: return
-        val now = SystemClock.uptimeMillis()
         if (result.gestures().isEmpty() || result.landmarks().isEmpty()) {
-            // Ignore short tracking dropouts during a pinch
-            if (pinching && now - lastHand < 300) return
             palmSince = 0L
             release()
             return
         }
+        val now = SystemClock.uptimeMillis()
         lastHand = now
         val name = result.gestures()[0][0].categoryName()
         val hand = result.landmarks()[0]
         val w = service.screenW
         val h = service.screenH
-        val wrist = hand[0]
         val index = hand[8]
         val thumb = hand[4]
-        val knuckle = hand[5]
-        val size = maxOf(hypot(wrist.x() - hand[9].x(), wrist.y() - hand[9].y()), 0.01f)
+        val size = maxOf(hypot(hand[0].x() - hand[9].x(), hand[0].y() - hand[9].y()), 0.01f)
         val ratio = hypot(index.x() - thumb.x(), index.y() - thumb.y()) / size
-        // A fist keeps the fingertip near the wrist, a pinch does not
-        val reach = hypot(index.x() - wrist.x(), index.y() - wrist.y()) / size
 
         if (name == "Open_Palm" && !pinching && now - pinchEnd > 1000) {
             if (palmSince == 0L) palmSince = now
@@ -198,59 +181,49 @@ class GestureService : Service(), LifecycleOwner {
             return
         }
 
-        if (!pinching && ratio < PINCH_ON && reach > 1.15f) {
+        val mx = (index.x() + thumb.x()) / 2
+        val my = (index.y() + thumb.y()) / 2
+        if (!pinching && ratio < 0.3f) {
             pinching = true
-            openFrames = 0
             pinchStart = now
-            // Go back to where you aimed before the fingers started closing
-            val aim = history.firstOrNull()
-            if (aim != null) {
-                fx = aim.second
-                fy = aim.third
-            }
             startX = fx
             startY = fy
-            knuckleX = knuckle.x()
-            knuckleY = knuckle.y()
+            midX = mx
+            midY = my
         }
         if (pinching) {
-            openFrames = if (ratio > PINCH_OFF) openFrames + 1 else 0
-            if (openFrames >= 2) {
-                if (dragging) service.dragEnd() else service.tap(startX, startY)
-                pinching = false
-                dragging = false
-                pinchEnd = now
-                history.clear()
-                service.setTarget(fx, fy, 0)
-                return
-            }
-            val dx = knuckle.x() - knuckleX
-            val dy = knuckle.y() - knuckleY
-            if (!dragging && openFrames == 0 && (now - pinchStart > HOLD_MS || hypot(dx, dy) > DRAG_MOVE)) {
+            val x = (startX + (mx - midX) / 0.5f * w).coerceIn(0f, w - 1)
+            val y = (startY + (my - midY) / 0.45f * h).coerceIn(0f, h - 1)
+            val moved = hypot(x - startX, y - startY)
+            if (!dragging && (now - pinchStart > 450 || moved > w * 0.12f)) {
                 dragging = true
                 service.dragStart(startX, startY)
             }
             if (dragging) {
-                fx = (startX + dx / 0.5f * w).coerceIn(0f, w - 1)
-                fy = (startY + dy / 0.45f * h).coerceIn(0f, h - 1)
-                service.dragMove(fx, fy)
+                fx = x
+                fy = y
+                service.dragMove(x, y)
             }
             service.setTarget(fx, fy, 1)
+            if (ratio > 0.5f) {
+                if (dragging) service.dragEnd() else service.tap(startX, startY)
+                pinching = false
+                dragging = false
+                pinchEnd = now
+            }
             return
         }
 
-        if (name == "Pointing_Up" && ratio > PINCH_OFF) {
+        if (name == "Pointing_Up" && ratio > 0.55f) {
             val x = ((index.x() - 0.25f) / 0.5f).coerceIn(0f, 1f) * (w - 1)
             val y = ((index.y() - 0.25f) / 0.45f).coerceIn(0f, 1f) * (h - 1)
             val a = (0.15f + hypot(x - fx, y - fy) / 200f).coerceAtMost(0.9f)
             fx += (x - fx) * a
             fy += (y - fy) * a
-            history.addLast(Triple(now, fx, fy))
         }
-        while (history.isNotEmpty() && now - history.first().first > 250) history.removeFirst()
         service.setTarget(fx, fy, 0)
 
-        if (now - lastAction < 900 || now - pinchEnd < 600) return
+        if (now - lastAction < 900) return
         when (name) {
             "Closed_Fist" -> service.goBack()
             "Victory" -> service.goHome()
