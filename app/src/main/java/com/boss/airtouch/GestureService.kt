@@ -23,13 +23,14 @@ import kotlin.math.hypot
 
 class GestureService : Service(), LifecycleOwner {
     companion object {
-        // Tuning numbers
-        const val PINCH_ON = 0.38f    // raise if pinch is not detected
-        const val PINCH_OFF = 0.55f
-        const val HOLD_MS = 400L      // hold this long to grab
-        const val DRAG_MOVE = 0.05f   // raise if taps turn into drags
-        const val ACTIVE_GAP = 60L    // lower = smoother but hotter
-        const val IDLE_GAP = 400L     // when no hand or paused
+        const val PINCH_ON = 0.22f      // fingers must touch; raise to 0.28 if missed
+        const val PINCH_OFF = 0.38f
+        const val AIM_FREEZE = 0.7f     // cursor stops once fingers come this close
+        const val HOLD_MS = 350L
+        const val DRAG_MOVE = 0.05f
+        const val ACTIVE_GAP = 50L
+        const val IDLE_GAP = 500L
+        const val SLEEP_AFTER = 60000L  // camera off after 1 minute without a hand
     }
 
     private val registry = LifecycleRegistry(this)
@@ -39,7 +40,9 @@ class GestureService : Service(), LifecycleOwner {
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var bound = false
+    private var boundAt = 0L
     private var userPaused = false
+    private var autoSlept = false
 
     private var paused = false
     private var lastHand = 0L
@@ -48,6 +51,7 @@ class GestureService : Service(), LifecycleOwner {
     private var palmSince = 0L
     private var palmUsed = false
     private var pinchEnd = 0L
+    private var prevRatio = 1f
 
     private var fx = -1f
     private var fy = -1f
@@ -63,8 +67,20 @@ class GestureService : Service(), LifecycleOwner {
 
     private val watch = object : Runnable {
         override fun run() {
+            val now = SystemClock.uptimeMillis()
+            if (bound && now - maxOf(lastHand, boundAt) > SLEEP_AFTER) {
+                userPaused = true
+                autoSlept = true
+                refreshNotice()
+            }
+            if (autoSlept && !getSystemService(PowerManager::class.java).isInteractive) {
+                userPaused = false
+                autoSlept = false
+                refreshNotice()
+            }
             updateCamera()
-            main.postDelayed(this, 500)
+            main.removeCallbacks(this)
+            main.postDelayed(this, 300)
         }
     }
 
@@ -80,6 +96,9 @@ class GestureService : Service(), LifecycleOwner {
             .build()
     }
 
+    private fun refreshNotice() =
+        getSystemService(NotificationManager::class.java).notify(1, notice())
+
     override fun onCreate() {
         super.onCreate()
         registry.currentState = Lifecycle.State.STARTED
@@ -94,6 +113,7 @@ class GestureService : Service(), LifecycleOwner {
             .setResultListener { result, _ -> handle(result) }
             .build()
         recognizer = GestureRecognizer.createFromOptions(this, options)
+        AirTouchAccessibility.cameraCheck = { main.post { updateCamera() } }
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             provider = future.get()
@@ -104,15 +124,19 @@ class GestureService : Service(), LifecycleOwner {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "toggle") {
             userPaused = !userPaused
-            getSystemService(NotificationManager::class.java).notify(1, notice())
-            updateCamera()
+        } else {
+            userPaused = false
         }
+        autoSlept = false
+        refreshNotice()
+        updateCamera()
         return START_STICKY
     }
 
     private fun updateCamera() {
         val p = provider ?: return
         val want = !userPaused && !AirTouchAccessibility.lockScreenShowing &&
+            SystemClock.uptimeMillis() > AirTouchAccessibility.yieldUntil &&
             getSystemService(PowerManager::class.java).isInteractive &&
             !getSystemService(KeyguardManager::class.java).isKeyguardLocked
         if (want == bound) return
@@ -122,6 +146,7 @@ class GestureService : Service(), LifecycleOwner {
             release()
             return
         }
+        boundAt = SystemClock.uptimeMillis()
         val analysis = ImageAnalysis.Builder()
             .setTargetResolution(Size(480, 360))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -161,7 +186,6 @@ class GestureService : Service(), LifecycleOwner {
         val service = AirTouchAccessibility.instance ?: return
         val now = SystemClock.uptimeMillis()
         if (result.gestures().isEmpty() || result.landmarks().isEmpty()) {
-            // Ignore short tracking dropouts during a pinch
             if (pinching && now - lastHand < 300) return
             palmSince = 0L
             release()
@@ -178,8 +202,9 @@ class GestureService : Service(), LifecycleOwner {
         val knuckle = hand[5]
         val size = maxOf(hypot(wrist.x() - hand[9].x(), wrist.y() - hand[9].y()), 0.01f)
         val ratio = hypot(index.x() - thumb.x(), index.y() - thumb.y()) / size
-        // A fist keeps the fingertip near the wrist, a pinch does not
         val reach = hypot(index.x() - wrist.x(), index.y() - wrist.y()) / size
+        val closing = ratio < prevRatio - 0.08f
+        prevRatio = ratio
 
         if (name == "Open_Palm" && !pinching && now - pinchEnd > 1000) {
             if (palmSince == 0L) palmSince = now
@@ -200,11 +225,10 @@ class GestureService : Service(), LifecycleOwner {
             return
         }
 
-        if (!pinching && ratio < PINCH_ON && reach > 1.15f) {
+        if (!pinching && ratio < PINCH_ON && reach > 1.1f) {
             pinching = true
             openFrames = 0
             pinchStart = now
-            // Go back to where you aimed before the fingers started closing
             val aim = history.firstOrNull()
             if (aim != null) {
                 fx = aim.second
@@ -228,28 +252,36 @@ class GestureService : Service(), LifecycleOwner {
             }
             val dx = knuckle.x() - knuckleX
             val dy = knuckle.y() - knuckleY
-            if (!dragging && openFrames == 0 && (now - pinchStart > HOLD_MS || hypot(dx, dy) > DRAG_MOVE)) {
+            val moved = hypot(dx, dy) > DRAG_MOVE
+            val held = now - pinchStart > HOLD_MS
+            if (!dragging && openFrames == 0 && (moved || held)) {
                 dragging = true
-                service.dragStart(startX, startY)
+                service.dragStart(startX, startY, !moved)
             }
             if (dragging) {
-                fx = (startX + dx / 0.5f * w).coerceIn(0f, w - 1)
-                fy = (startY + dy / 0.45f * h).coerceIn(0f, h - 1)
+                val x = (startX + dx / 0.5f * w).coerceIn(0f, w - 1)
+                val y = (startY + dy / 0.45f * h).coerceIn(0f, h - 1)
+                fx += (x - fx) * 0.6f
+                fy += (y - fy) * 0.6f
                 service.dragMove(fx, fy)
             }
             service.setTarget(fx, fy, 1)
             return
         }
 
-        if (name == "Pointing_Up" && ratio > PINCH_OFF) {
+        val settled = now - pinchEnd > 300
+        if (name == "Pointing_Up" && ratio > AIM_FREEZE && !closing && settled) {
             val x = ((index.x() - 0.25f) / 0.5f).coerceIn(0f, 1f) * (w - 1)
             val y = ((index.y() - 0.25f) / 0.45f).coerceIn(0f, 1f) * (h - 1)
-            val a = (0.3f + hypot(x - fx, y - fy) / 200f).coerceAtMost(0.9f)
-            fx += (x - fx) * a
-            fy += (y - fy) * a
+            val distance = hypot(x - fx, y - fy)
+            if (distance > 6f) {
+                val a = (0.25f + distance / 250f).coerceAtMost(0.9f)
+                fx += (x - fx) * a
+                fy += (y - fy) * a
+            }
             history.addLast(Triple(now, fx, fy))
         }
-        while (history.isNotEmpty() && now - history.first().first > 250) history.removeFirst()
+        while (history.size > 1 && now - history.first().first > 300) history.removeFirst()
         service.setTarget(fx, fy, 0)
 
         if (now - lastAction < 900 || now - pinchEnd < 600) return
@@ -264,6 +296,7 @@ class GestureService : Service(), LifecycleOwner {
     }
 
     override fun onDestroy() {
+        AirTouchAccessibility.cameraCheck = null
         main.removeCallbacks(watch)
         registry.currentState = Lifecycle.State.DESTROYED
         provider?.unbindAll()
