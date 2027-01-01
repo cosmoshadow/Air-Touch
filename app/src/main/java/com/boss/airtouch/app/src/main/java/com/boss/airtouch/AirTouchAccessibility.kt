@@ -2,8 +2,10 @@ package com.boss.airtouch
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.*
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
@@ -11,15 +13,24 @@ import android.view.Choreographer
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlin.math.abs
+import kotlin.math.exp
 
 class AirTouchAccessibility : AccessibilityService() {
     companion object {
+        const val FACE_GAP_MS = 2500L   // camera rest when you open an app, 0 turns it off
         var instance: AirTouchAccessibility? = null
         @Volatile var lockScreenShowing = false
+        @Volatile var yieldUntil = 0L
+        var cameraCheck: (() -> Unit)? = null
     }
 
     private var overlay: CursorOverlay? = null
     private val main = Handler(Looper.getMainLooper())
+    private val probeThread = HandlerThread("probe").apply { start() }
+    private val background = Handler(probeThread.looper)
+    private var lastPackage = ""
+    private var homePackage: String? = null
     var screenW = 1080f
     var screenH = 2400f
     @Volatile private var tx = 0f
@@ -30,6 +41,8 @@ class AirTouchAccessibility : AccessibilityService() {
     private var curX = 0f
     private var curY = 0f
     private var lastProbe = 0L
+    private var lastFrameNs = 0L
+    private var drawn = ""
 
     private var stroke: GestureDescription.StrokeDescription? = null
     private var lastX = 0f
@@ -37,9 +50,12 @@ class AirTouchAccessibility : AccessibilityService() {
     private var wantX = 0f
     private var wantY = 0f
     private var up = false
+    private var lastMove = 0L
 
     override fun onServiceConnected() {
         instance = this
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        homePackage = packageManager.resolveActivity(home, 0)?.activityInfo?.packageName
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val m = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -59,9 +75,10 @@ class AirTouchAccessibility : AccessibilityService() {
         overlay = CursorOverlay(this).also { wm.addView(it, params) }
     }
 
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
+    override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         active = false
+        probeThread.quitSafely()
         overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
         overlay = null
         return super.onUnbind(intent)
@@ -72,6 +89,15 @@ class AirTouchAccessibility : AccessibilityService() {
         if (name.startsWith("android.")) return
         lockScreenShowing = listOf("applock", "accesscontrol", "confirmlock", "biometric", "lockpattern", "lockpassword")
             .any { name.contains(it) }
+        val pkg = event.packageName?.toString() ?: return
+        if (pkg == "com.android.systemui" || name.contains("inputmethod")) return
+        if (pkg != lastPackage) {
+            lastPackage = pkg
+            if (pkg != packageName && pkg != homePackage) {
+                yieldUntil = SystemClock.uptimeMillis() + FACE_GAP_MS
+            }
+        }
+        cameraCheck?.invoke()
     }
 
     override fun onInterrupt() {}
@@ -88,6 +114,8 @@ class AirTouchAccessibility : AccessibilityService() {
         main.post {
             if (!running) {
                 running = true
+                lastFrameNs = 0L
+                drawn = ""
                 Choreographer.getInstance().postFrameCallback(frame)
             }
         }
@@ -106,23 +134,37 @@ class AirTouchAccessibility : AccessibilityService() {
                 running = false
                 return
             }
-            curX += (tx - curX) * 0.4f
-            curY += (ty - curY) * 0.4f
+            val dt = if (lastFrameNs == 0L) 16f else (time - lastFrameNs) / 1_000_000f
+            lastFrameNs = time
+            val a = 1f - exp(-dt / 45f)
+            curX += (tx - curX) * a
+            curY += (ty - curY) * a
+            if (abs(tx - curX) < 0.5f) curX = tx
+            if (abs(ty - curY) < 0.5f) curY = ty
+
             val now = SystemClock.uptimeMillis()
-            if (now - lastProbe > 200) {
+            if (now - lastProbe > 350) {
                 lastProbe = now
-                probe(view)
+                val x = curX.toInt()
+                val y = curY.toInt()
+                background.post { probe(view, x, y) }
             }
             view.cx = curX
             view.cy = curY
             view.state = state
             view.shown = true
-            view.invalidate()
+            // Redraw only when something changed, to save battery
+            val key = "$curX $curY $state ${view.box} ${view.typing} ${view.color} ${view.cursorStyle} ${view.sizePercent}"
+            if (key != drawn) {
+                drawn = key
+                view.invalidate()
+            }
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
-    private fun probe(view: CursorOverlay) {
+    // Runs off the main thread so the cursor never stops for it
+    private fun probe(view: CursorOverlay, x: Int, y: Int) {
         view.cursorStyle = Prefs.style(this)
         view.color = Prefs.color(this)
         view.sizePercent = Prefs.size(this)
@@ -132,7 +174,7 @@ class AirTouchAccessibility : AccessibilityService() {
         }
         val root = rootInActiveWindow ?: return
         val best = arrayOfNulls<Rect>(1)
-        find(root, curX.toInt(), curY.toInt(), best)
+        find(root, x, y, best)
         view.box = best[0]?.let { RectF(it) }
         view.typing = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isEditable == true
     }
@@ -156,38 +198,48 @@ class AirTouchAccessibility : AccessibilityService() {
         val ok = dispatchGesture(
             GestureDescription.Builder().addStroke(s).build(),
             object : GestureResultCallback() {
-                override fun onCompleted(g: GestureDescription?) = next()
+                override fun onCompleted(g: GestureDescription?) = next(s)
                 override fun onCancelled(g: GestureDescription?) {
-                    stroke = null
+                    if (stroke === s) stroke = null
                 }
             }, null
         )
-        if (!ok) stroke = null
+        if (!ok) {
+            stroke = null
+            // A short new gesture cancels any finger left down
+            tap(1f, screenH / 2)
+        }
     }
 
-    private fun next() {
-        val s = stroke ?: return
+    private fun next(done: GestureDescription.StrokeDescription) {
+        if (stroke !== done) return
+        // Safety: lift the finger if the hand stops reporting
+        if (SystemClock.uptimeMillis() - lastMove > 600) up = true
         val x = if (wantX == lastX && wantY == lastY) wantX + 0.5f else wantX
         val path = Path()
         path.moveTo(lastX, lastY)
         path.lineTo(x, wantY)
         lastX = x
         lastY = wantY
-        val n = s.continueStroke(path, 0, 30, !up)
+        val n = done.continueStroke(path, 0, 50, !up)
         stroke = if (up) null else n
-        send(n)
+        if (up) {
+            dispatchGesture(GestureDescription.Builder().addStroke(n).build(), null, null)
+        } else {
+            send(n)
+        }
     }
 
-    fun dragStart(x: Float, y: Float) {
+    fun dragStart(x: Float, y: Float, hold: Boolean) {
         main.post {
-            if (stroke != null) return@post
             lastX = inX(x)
             lastY = inY(y)
             wantX = lastX
             wantY = lastY
             up = false
+            lastMove = SystemClock.uptimeMillis()
             val path = Path().apply { moveTo(lastX, lastY) }
-            val s = GestureDescription.StrokeDescription(path, 0, 600, true)
+            val s = GestureDescription.StrokeDescription(path, 0, if (hold) 500L else 40L, true)
             stroke = s
             send(s)
         }
@@ -197,6 +249,7 @@ class AirTouchAccessibility : AccessibilityService() {
         main.post {
             wantX = inX(x)
             wantY = inY(y)
+            lastMove = SystemClock.uptimeMillis()
         }
     }
 
