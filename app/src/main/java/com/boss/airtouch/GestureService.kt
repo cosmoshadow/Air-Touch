@@ -20,17 +20,18 @@ import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizer
 import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizerResult
 import java.util.concurrent.Executors
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 class GestureService : Service(), LifecycleOwner {
     companion object {
-        const val PINCH_ON = 0.22f      // fingers must touch; raise to 0.28 if missed
-        const val PINCH_OFF = 0.38f
-        const val AIM_FREEZE = 0.7f     // cursor stops once fingers come this close
+        const val PINCH_ON = 0.30f      // raise if pinch is missed, lower if too early
+        const val PINCH_OFF = 0.45f
+        const val AIM_FREEZE = 0.7f
         const val HOLD_MS = 350L
         const val DRAG_MOVE = 0.05f
         const val ACTIVE_GAP = 50L
         const val IDLE_GAP = 500L
-        const val SLEEP_AFTER = 60000L  // camera off after 1 minute without a hand
+        const val SLEEP_AFTER = 60000L
     }
 
     private val registry = LifecycleRegistry(this)
@@ -185,7 +186,7 @@ class GestureService : Service(), LifecycleOwner {
     private fun handle(result: GestureRecognizerResult) {
         val service = AirTouchAccessibility.instance ?: return
         val now = SystemClock.uptimeMillis()
-        if (result.gestures().isEmpty() || result.landmarks().isEmpty()) {
+        if (result.gestures().isEmpty() || result.landmarks().isEmpty() || result.worldLandmarks().isEmpty()) {
             if (pinching && now - lastHand < 300) return
             palmSince = 0L
             release()
@@ -196,13 +197,20 @@ class GestureService : Service(), LifecycleOwner {
         val hand = result.landmarks()[0]
         val w = service.screenW
         val h = service.screenH
-        val wrist = hand[0]
         val index = hand[8]
-        val thumb = hand[4]
         val knuckle = hand[5]
-        val size = maxOf(hypot(wrist.x() - hand[9].x(), wrist.y() - hand[9].y()), 0.01f)
-        val ratio = hypot(index.x() - thumb.x(), index.y() - thumb.y()) / size
-        val reach = hypot(index.x() - wrist.x(), index.y() - wrist.y()) / size
+
+        // Measure the pinch in 3D so turning your hand matters less
+        val p = result.worldLandmarks()[0]
+        fun gapOf(a: Int, b: Int): Float {
+            val x = p[a].x() - p[b].x()
+            val y = p[a].y() - p[b].y()
+            val z = p[a].z() - p[b].z()
+            return sqrt(x * x + y * y + z * z)
+        }
+        val palm = maxOf(gapOf(0, 9), 0.01f)
+        val ratio = gapOf(4, 8) / palm
+        val reach = gapOf(0, 8) / palm
         val closing = ratio < prevRatio - 0.08f
         prevRatio = ratio
 
@@ -261,8 +269,9 @@ class GestureService : Service(), LifecycleOwner {
             if (dragging) {
                 val x = (startX + dx / 0.5f * w).coerceIn(0f, w - 1)
                 val y = (startY + dy / 0.45f * h).coerceIn(0f, h - 1)
-                fx += (x - fx) * 0.6f
-                fy += (y - fy) * 0.6f
+                val s = (0.3f + hypot(x - fx, y - fy) / 300f).coerceAtMost(0.95f)
+                fx += (x - fx) * s
+                fy += (y - fy) * s
                 service.dragMove(fx, fy)
             }
             service.setTarget(fx, fy, 1)
