@@ -33,7 +33,8 @@ class MainActivity : Activity() {
         })
         page.addView(Ui.button(this, "Stop") { stopService(Intent(this, GestureService::class.java)) })
         page.addView(Ui.button(this, "Cursor") { startActivity(Intent(this, CursorActivity::class.java)) })
-        page.addView(Ui.text(this, "Point: move\nPinch: tap\nHold pinch: drag\nFist: back\nVictory: home\nThumbs: scroll\nOpen palm: pause", 16f))
+        page.addView(Ui.button(this, "Sync gestures") { Gestures.sync(this) })
+        page.addView(Ui.text(this, "Point: move\nPinch: tap\nHold pinch: drag\nFist: back\nV sign: home\nTwo fingers together: scroll\nOpen palm: pause", 16f))
     }
 
     private fun keepRunningDialog() {
