@@ -121,7 +121,7 @@ class GestureService : Service(), LifecycleOwner {
             .setBaseOptions(BaseOptions.builder().setModelAssetPath("gesture_recognizer.task").build())
             .setRunningMode(RunningMode.LIVE_STREAM)
             .setNumHands(1)
-            .setResultListener { result, _ -> handle(result) }
+            .setResultListener { result, input -> handle(result); if (!paused) Gestures.check(this, result, input.width, input.height) }
             .build()
         recognizer = GestureRecognizer.createFromOptions(this, options)
         AirTouchAccessibility.cameraCheck = { main.post { updateCamera() } }
