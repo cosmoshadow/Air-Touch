@@ -19,6 +19,7 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizer
 import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizerResult
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -29,9 +30,10 @@ class GestureService : Service(), LifecycleOwner {
         const val AIM_FREEZE = 0.7f
         const val HOLD_MS = 350L
         const val DRAG_MOVE = 0.05f
-        const val ACTIVE_GAP = 50L
+        const val ACTIVE_GAP = 30L      // raise to 50 if the phone gets hot
         const val IDLE_GAP = 500L
         const val SLEEP_AFTER = 60000L
+        const val TOGETHER = 0.4f       // raise if two-finger scroll is missed
     }
 
     private val registry = LifecycleRegistry(this)
@@ -53,6 +55,8 @@ class GestureService : Service(), LifecycleOwner {
     private var palmUsed = false
     private var pinchEnd = 0L
     private var prevRatio = 1f
+    private var scrollDir = 0
+    private var scrollSince = 0L
 
     private var fx = -1f
     private var fy = -1f
@@ -65,6 +69,12 @@ class GestureService : Service(), LifecycleOwner {
     private var knuckleX = 0f
     private var knuckleY = 0f
     private val history = ArrayDeque<Triple<Long, Float, Float>>()
+
+    private var aimTime = 0L
+    private var rawX = 0f
+    private var rawY = 0f
+    private var speedX = 0f
+    private var speedY = 0f
 
     private val watch = object : Runnable {
         override fun run() {
@@ -179,8 +189,28 @@ class GestureService : Service(), LifecycleOwner {
         if (dragging) AirTouchAccessibility.instance?.dragEnd()
         dragging = false
         pinching = false
+        scrollDir = 0
         history.clear()
         AirTouchAccessibility.instance?.hideCursor()
+    }
+
+    // Smooths strongly when you move slowly, lightly when you move fast
+    private fun aim(x: Float, y: Float, now: Long) {
+        if (now - aimTime > 200) {
+            rawX = x
+            rawY = y
+            speedX = 0f
+            speedY = 0f
+        }
+        val dt = ((now - aimTime).coerceIn(10L, 100L)) / 1000f
+        aimTime = now
+        fun alpha(cutoff: Float) = 1f / (1f + 1f / (6.283f * cutoff * dt))
+        speedX += alpha(1f) * ((x - rawX) / dt - speedX)
+        speedY += alpha(1f) * ((y - rawY) / dt - speedY)
+        rawX = x
+        rawY = y
+        fx += alpha(1.2f + 0.004f * abs(speedX)) * (x - fx)
+        fy += alpha(1.2f + 0.004f * abs(speedY)) * (y - fy)
     }
 
     private fun handle(result: GestureRecognizerResult) {
@@ -200,7 +230,6 @@ class GestureService : Service(), LifecycleOwner {
         val index = hand[8]
         val knuckle = hand[5]
 
-        // Measure the pinch in 3D so turning your hand matters less
         val p = result.worldLandmarks()[0]
         fun gapOf(a: Int, b: Int): Float {
             val x = p[a].x() - p[b].x()
@@ -213,6 +242,11 @@ class GestureService : Service(), LifecycleOwner {
         val reach = gapOf(0, 8) / palm
         val closing = ratio < prevRatio - 0.08f
         prevRatio = ratio
+
+        // Index and middle together, ring and little finger folded
+        val twoFingers = reach > 1.5f && gapOf(0, 12) / palm > 1.5f &&
+            gapOf(0, 16) / palm < 1.4f && gapOf(0, 20) / palm < 1.4f &&
+            gapOf(8, 12) / palm < TOGETHER
 
         if (name == "Open_Palm" && !pinching && now - pinchEnd > 1000) {
             if (palmSince == 0L) palmSince = now
@@ -233,14 +267,31 @@ class GestureService : Service(), LifecycleOwner {
             return
         }
 
+        if (twoFingers && !pinching) {
+            val rise = index.y() - knuckle.y()
+            val dir = if (rise < -0.08f) 1 else if (rise > 0.08f) -1 else 0
+            if (dir != scrollDir) {
+                scrollDir = dir
+                scrollSince = now
+            }
+            service.setTarget(fx, fy, 0)
+            if (dir != 0 && now - scrollSince > 150 && now - lastAction > 900) {
+                if (dir == 1) service.swipe(w / 2, h * 0.3f, h * 0.7f)
+                else service.swipe(w / 2, h * 0.7f, h * 0.3f)
+                lastAction = now
+            }
+            return
+        }
+        scrollDir = 0
+
         if (!pinching && ratio < PINCH_ON && reach > 1.1f) {
             pinching = true
             openFrames = 0
             pinchStart = now
-            val aim = history.firstOrNull()
-            if (aim != null) {
-                fx = aim.second
-                fy = aim.third
+            val before = history.firstOrNull()
+            if (before != null) {
+                fx = before.second
+                fy = before.third
             }
             startX = fx
             startY = fy
@@ -269,9 +320,7 @@ class GestureService : Service(), LifecycleOwner {
             if (dragging) {
                 val x = (startX + dx / 0.5f * w).coerceIn(0f, w - 1)
                 val y = (startY + dy / 0.45f * h).coerceIn(0f, h - 1)
-                val s = (0.3f + hypot(x - fx, y - fy) / 300f).coerceAtMost(0.95f)
-                fx += (x - fx) * s
-                fy += (y - fy) * s
+                aim(x, y, now)
                 service.dragMove(fx, fy)
             }
             service.setTarget(fx, fy, 1)
@@ -282,12 +331,7 @@ class GestureService : Service(), LifecycleOwner {
         if (name == "Pointing_Up" && ratio > AIM_FREEZE && !closing && settled) {
             val x = ((index.x() - 0.25f) / 0.5f).coerceIn(0f, 1f) * (w - 1)
             val y = ((index.y() - 0.25f) / 0.45f).coerceIn(0f, 1f) * (h - 1)
-            val distance = hypot(x - fx, y - fy)
-            if (distance > 6f) {
-                val a = (0.25f + distance / 250f).coerceAtMost(0.9f)
-                fx += (x - fx) * a
-                fy += (y - fy) * a
-            }
+            aim(x, y, now)
             history.addLast(Triple(now, fx, fy))
         }
         while (history.size > 1 && now - history.first().first > 300) history.removeFirst()
@@ -297,8 +341,6 @@ class GestureService : Service(), LifecycleOwner {
         when (name) {
             "Closed_Fist" -> service.goBack()
             "Victory" -> service.goHome()
-            "Thumb_Up" -> service.swipe(w / 2, h * 0.3f, h * 0.7f)
-            "Thumb_Down" -> service.swipe(w / 2, h * 0.7f, h * 0.3f)
             else -> return
         }
         lastAction = now
