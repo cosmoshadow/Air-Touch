@@ -4,9 +4,13 @@ import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
+import android.media.AudioManager
 import android.os.*
 import android.util.Size
+import android.view.KeyEvent
+import android.widget.Toast
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
@@ -25,15 +29,13 @@ import kotlin.math.sqrt
 
 class GestureService : Service(), LifecycleOwner {
     companion object {
-        const val PINCH_ON = 0.30f      // raise if pinch is missed, lower if too early
-        const val PINCH_OFF = 0.45f
         const val AIM_FREEZE = 0.7f
         const val HOLD_MS = 350L
         const val DRAG_MOVE = 0.05f
-        const val ACTIVE_GAP = 30L      // raise to 50 if the phone gets hot
+        const val ACTIVE_GAP = 30L
         const val IDLE_GAP = 500L
         const val SLEEP_AFTER = 60000L
-        const val TOGETHER = 0.4f       // raise if two-finger scroll is missed
+        const val TOGETHER = 0.4f
     }
 
     private val registry = LifecycleRegistry(this)
@@ -57,6 +59,9 @@ class GestureService : Service(), LifecycleOwner {
     private var prevRatio = 1f
     private var scrollDir = 0
     private var scrollSince = 0L
+    private var lightCheck = 0L
+    private var darkWarned = 0L
+    private var setupLow = 10f
 
     private var fx = -1f
     private var fy = -1f
@@ -110,6 +115,10 @@ class GestureService : Service(), LifecycleOwner {
     private fun refreshNotice() =
         getSystemService(NotificationManager::class.java).notify(1, notice())
 
+    private fun say(text: String) {
+        main.post { Toast.makeText(this, text, Toast.LENGTH_LONG).show() }
+    }
+
     override fun onCreate() {
         super.onCreate()
         registry.currentState = Lifecycle.State.STARTED
@@ -133,11 +142,7 @@ class GestureService : Service(), LifecycleOwner {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "toggle") {
-            userPaused = !userPaused
-        } else {
-            userPaused = false
-        }
+        userPaused = if (intent?.action == "toggle") !userPaused else false
         autoSlept = false
         refreshNotice()
         updateCamera()
@@ -182,7 +187,23 @@ class GestureService : Service(), LifecycleOwner {
         }
         val bitmap = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
         proxy.close()
+        if (now - lightCheck > 3000) {
+            lightCheck = now
+            checkLight(bitmap, now)
+        }
         recognizer?.recognizeAsync(BitmapImageBuilder(bitmap).build(), now)
+    }
+
+    private fun checkLight(b: Bitmap, now: Long) {
+        var total = 0
+        for (i in 0 until 10) for (j in 0 until 10) {
+            val c = b.getPixel(b.width * i / 10, b.height * j / 10)
+            total += (Color.red(c) + Color.green(c) + Color.blue(c)) / 3
+        }
+        if (total / 100 < 45 && now - darkWarned > 60000) {
+            darkWarned = now
+            say("Low light: tracking may be less accurate")
+        }
     }
 
     private fun release() {
@@ -194,7 +215,6 @@ class GestureService : Service(), LifecycleOwner {
         AirTouchAccessibility.instance?.hideCursor()
     }
 
-    // Smooths strongly when you move slowly, lightly when you move fast
     private fun aim(x: Float, y: Float, now: Long) {
         if (now - aimTime > 200) {
             rawX = x
@@ -213,9 +233,24 @@ class GestureService : Service(), LifecycleOwner {
         fy += alpha(1.2f + 0.004f * abs(speedY)) * (y - fy)
     }
 
+    private fun media(key: Int) {
+        val audio = getSystemService(AudioManager::class.java)
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+    }
+
+    private fun volume(direction: Int) = getSystemService(AudioManager::class.java)
+        .adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+
     private fun handle(result: GestureRecognizerResult) {
         val service = AirTouchAccessibility.instance ?: return
         val now = SystemClock.uptimeMillis()
+        if (setupLow < 10f && now > Extras.setupUntil) {
+            val value = (setupLow + 0.1f).coerceIn(0.22f, 0.42f)
+            Extras.setPinch(this, value)
+            setupLow = 10f
+            say("Pinch saved")
+        }
         if (result.gestures().isEmpty() || result.landmarks().isEmpty() || result.worldLandmarks().isEmpty()) {
             if (pinching && now - lastHand < 300) return
             palmSince = 0L
@@ -243,7 +278,14 @@ class GestureService : Service(), LifecycleOwner {
         val closing = ratio < prevRatio - 0.08f
         prevRatio = ratio
 
-        // Index and middle together, ring and little finger folded
+        // During pinch setup only measure, do not act
+        if (now < Extras.setupUntil) {
+            if (reach > 1.1f) setupLow = minOf(setupLow, ratio)
+            return
+        }
+        val pinchOn = Extras.pinchOn(this)
+        val pinchOff = pinchOn + 0.15f
+
         val twoFingers = reach > 1.5f && gapOf(0, 12) / palm > 1.5f &&
             gapOf(0, 16) / palm < 1.4f && gapOf(0, 20) / palm < 1.4f &&
             gapOf(8, 12) / palm < TOGETHER
@@ -268,23 +310,31 @@ class GestureService : Service(), LifecycleOwner {
         }
 
         if (twoFingers && !pinching) {
-            val rise = index.y() - knuckle.y()
-            val dir = if (rise < -0.08f) 1 else if (rise > 0.08f) -1 else 0
+            val dx = (index.x() - knuckle.x()) * 0.75f
+            val dy = index.y() - knuckle.y()
+            val dir = when {
+                maxOf(abs(dx), abs(dy)) < 0.08f -> 0
+                abs(dy) > abs(dx) -> if (dy < 0) 1 else 2
+                else -> if (dx < 0) 3 else 4
+            }
             if (dir != scrollDir) {
                 scrollDir = dir
                 scrollSince = now
             }
             service.setTarget(fx, fy, 0)
-            if (dir != 0 && now - scrollSince > 150 && now - lastAction > 900) {
-                if (dir == 1) service.swipe(w / 2, h * 0.3f, h * 0.7f)
-                else service.swipe(w / 2, h * 0.7f, h * 0.3f)
+            if (dir != 0 && now - scrollSince > 200 && now - lastAction > 900) {
+                when (dir) {
+                    1 -> service.swipe(w / 2, h * 0.3f, h * 0.7f)
+                    2 -> service.swipe(w / 2, h * 0.7f, h * 0.3f)
+                    else -> Extras.swipeSide(service, dir == 3)
+                }
                 lastAction = now
             }
             return
         }
         scrollDir = 0
 
-        if (!pinching && ratio < PINCH_ON && reach > 1.1f) {
+        if (!pinching && ratio < pinchOn && reach > 1.1f) {
             pinching = true
             openFrames = 0
             pinchStart = now
@@ -299,9 +349,9 @@ class GestureService : Service(), LifecycleOwner {
             knuckleY = knuckle.y()
         }
         if (pinching) {
-            openFrames = if (ratio > PINCH_OFF) openFrames + 1 else 0
+            openFrames = if (ratio > pinchOff) openFrames + 1 else 0
             if (openFrames >= 2) {
-                if (dragging) service.dragEnd() else service.tap(startX, startY)
+                if (dragging) service.dragEnd() else Extras.tap(service, startX, startY)
                 pinching = false
                 dragging = false
                 pinchEnd = now
@@ -341,6 +391,9 @@ class GestureService : Service(), LifecycleOwner {
         when (name) {
             "Closed_Fist" -> service.goBack()
             "Victory" -> service.goHome()
+            "Thumb_Up" -> volume(AudioManager.ADJUST_RAISE)
+            "Thumb_Down" -> volume(AudioManager.ADJUST_LOWER)
+            "ILoveYou" -> media(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
             else -> return
         }
         lastAction = now
