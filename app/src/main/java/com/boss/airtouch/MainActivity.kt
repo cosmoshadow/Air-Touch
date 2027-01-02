@@ -7,12 +7,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
     private lateinit var status: TextView
+
+    private fun say(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,13 +32,24 @@ class MainActivity : Activity() {
             if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 startForegroundService(Intent(this, GestureService::class.java))
             } else {
-                Toast.makeText(this, "Allow the camera first", Toast.LENGTH_SHORT).show()
+                say("Allow the camera first")
             }
         })
         page.addView(Ui.button(this, "Stop") { stopService(Intent(this, GestureService::class.java)) })
         page.addView(Ui.button(this, "Cursor") { startActivity(Intent(this, CursorActivity::class.java)) })
         page.addView(Ui.button(this, "Sync gestures") { Gestures.sync(this) })
-        page.addView(Ui.text(this, "Point: move\nPinch: tap\nHold pinch: drag\nFist: back\nV sign: home\nTwo fingers together: scroll\nOpen palm: pause", 16f))
+        page.addView(Ui.button(this, "Pinch setup") {
+            Extras.setupUntil = SystemClock.uptimeMillis() + 8000
+            say("With AirTouch started, pinch and open 5 times now")
+        })
+        lateinit var sound: Button
+        fun soundLabel() = if (Extras.sound(this)) "Tap sound: On" else "Tap sound: Off"
+        sound = Ui.button(this, soundLabel()) {
+            Extras.toggleSound(this)
+            sound.text = soundLabel()
+        }
+        page.addView(sound)
+        page.addView(Ui.text(this, "Point: move\nPinch: tap\nHold pinch: drag\nFist: back\nV sign: home\nTwo fingers up or down: scroll\nTwo fingers left or right: swipe\nThumb up or down: volume\nILoveYou sign: play or pause\nOpen palm: pause", 16f))
     }
 
     private fun keepRunningDialog() {
